@@ -1,0 +1,1513 @@
+#!/usr/bin/env python3
+
+import io
+import re
+import subprocess
+import sys
+import tokenize
+from html.parser import HTMLParser
+
+
+# ============================================================
+# KONFIGURASI
+# ============================================================
+
+FONT_NAME = "FantasqueSansM Nerd Font"
+FONT_SIZE_PT = 12
+
+# Lebar karakter monospace dalam twips.
+CHAR_WIDTH = 144
+
+# Padding kiri + kanan kotak kode.
+PADDING = 360
+
+# Lebar minimum kotak kode.
+MIN_WIDTH = 1800
+
+# Lebar maksimum kotak kode.
+# Sekitar 16 cm / cocok untuk halaman A4 dengan margin normal.
+MAX_WIDTH = 9070
+
+# Warna background code box.
+CODE_BACKGROUND = (0, 0, 0)
+
+
+# ============================================================
+# ONE DARK PRO MIX
+# BRACKET PAIR COLORIZATION
+# ============================================================
+
+# Warna bracket berdasarkan kedalaman nesting.
+#
+# Palette dibuat mengikuti warna khas One Dark:
+#
+# Level 1 = Gold
+# Level 2 = Purple
+# Level 3 = Blue
+#
+# Jika nesting lebih dari 3 level,
+# warna akan berulang.
+
+BRACKET_COLORS = [
+    (229, 192, 123),  # #E5C07B
+    (198, 120, 221),  # #C678DD
+    (97, 175, 239),   # #61AFEF
+]
+
+
+BRACKET_OPENERS = {
+    "(",
+    "[",
+    "{",
+}
+
+
+BRACKET_CLOSERS = {
+    ")",
+    "]",
+    "}",
+}
+
+
+BRACKET_PAIRS = {
+    ")": "(",
+    "]": "[",
+    "}": "{",
+}
+
+
+# ============================================================
+# HTML PARSER
+# ============================================================
+
+class VSCodeHTMLParser(HTMLParser):
+
+    def __init__(self):
+
+        super().__init__(
+            convert_charrefs=True
+        )
+
+        self.runs = []
+        self.style_stack = []
+
+    # --------------------------------------------------------
+    # START TAG
+    # --------------------------------------------------------
+
+    def handle_starttag(self, tag, attrs):
+
+        attrs = dict(attrs)
+
+        if tag == "span":
+
+            style = parse_css_style(
+                attrs.get("style", "")
+            )
+
+            self.style_stack.append(
+                style
+            )
+
+        elif tag == "br":
+
+            self.runs.append(
+                ("\n", {})
+            )
+
+        elif tag == "div":
+
+            # VS Code menggunakan <div>
+            # untuk setiap baris kode.
+            #
+            # Jangan membuat newline sebelum
+            # baris pertama.
+
+            if (
+                self.runs
+                and self.runs[-1][0] != "\n"
+            ):
+
+                self.runs.append(
+                    ("\n", {})
+                )
+
+    # --------------------------------------------------------
+    # END TAG
+    # --------------------------------------------------------
+
+    def handle_endtag(self, tag):
+
+        if tag == "span":
+
+            if self.style_stack:
+
+                self.style_stack.pop()
+
+        elif tag == "div":
+
+            if (
+                self.runs
+                and self.runs[-1][0] != "\n"
+            ):
+
+                self.runs.append(
+                    ("\n", {})
+                )
+
+    # --------------------------------------------------------
+    # TEXT
+    # --------------------------------------------------------
+
+    def handle_data(self, data):
+
+        if not data:
+            return
+
+        style = {}
+
+        # Gabungkan semua style dari span yang aktif.
+
+        for item in self.style_stack:
+
+            style.update(item)
+
+        self.runs.append(
+            (
+                data,
+                style
+            )
+        )
+
+
+# ============================================================
+# CSS COLOR
+# ============================================================
+
+def parse_css_style(style):
+
+    result = {}
+
+    if not style:
+        return result
+
+    for item in style.split(";"):
+
+        if ":" not in item:
+            continue
+
+        key, value = item.split(
+            ":",
+            1
+        )
+
+        key = key.strip().lower()
+        value = value.strip()
+
+        # ----------------------------------------------------
+        # FOREGROUND COLOR
+        # ----------------------------------------------------
+
+        if key == "color":
+
+            color = parse_color(
+                value
+            )
+
+            if color is not None:
+
+                result["color"] = color
+
+        # ----------------------------------------------------
+        # BACKGROUND COLOR
+        # ----------------------------------------------------
+
+        elif key == "background-color":
+
+            color = parse_color(
+                value
+            )
+
+            if color is not None:
+
+                result["background"] = color
+
+        # ----------------------------------------------------
+        # FONT STYLE
+        # ----------------------------------------------------
+
+        elif key == "font-style":
+
+            if value.lower() == "italic":
+
+                result["italic"] = True
+
+        # ----------------------------------------------------
+        # FONT WEIGHT
+        # ----------------------------------------------------
+
+        elif key == "font-weight":
+
+            if value.lower() in (
+                "bold",
+                "700",
+                "800",
+                "900",
+            ):
+
+                result["bold"] = True
+
+    return result
+
+
+# ============================================================
+# PARSE CSS COLOR
+# ============================================================
+
+def parse_color(value):
+
+    """
+    Mendukung:
+
+        #RGB
+        #RRGGBB
+        rgb(r,g,b)
+        rgba(r,g,b,a)
+
+    Alpha rgba diabaikan karena RTF klasik
+    tidak memiliki alpha color.
+    """
+
+    value = value.strip().lower()
+
+    # --------------------------------------------------------
+    # HEX
+    # --------------------------------------------------------
+
+    if value.startswith("#"):
+
+        value = value[1:]
+
+        if len(value) == 3:
+
+            value = "".join(
+                c + c
+                for c in value
+            )
+
+        if len(value) != 6:
+            return None
+
+        if not re.fullmatch(
+            r"[0-9a-f]{6}",
+            value
+        ):
+            return None
+
+        return (
+            int(value[0:2], 16),
+            int(value[2:4], 16),
+            int(value[4:6], 16),
+        )
+
+    # --------------------------------------------------------
+    # RGB / RGBA
+    # --------------------------------------------------------
+
+    match = re.fullmatch(
+        r"rgba?\(\s*"
+        r"(\d+)\s*,\s*"
+        r"(\d+)\s*,\s*"
+        r"(\d+)"
+        r"(?:\s*,\s*[\d.]+)?"
+        r"\s*\)",
+        value
+    )
+
+    if match:
+
+        r = int(match.group(1))
+        g = int(match.group(2))
+        b = int(match.group(3))
+
+        return (
+            max(0, min(255, r)),
+            max(0, min(255, g)),
+            max(0, min(255, b)),
+        )
+
+    return None
+
+
+# ============================================================
+# MENGHITUNG PANJANG BARIS TERPANJANG
+# ============================================================
+
+def get_max_line_length(runs):
+
+    """
+    Menghitung panjang baris kode terpanjang.
+
+    Tab dihitung sebagai 4 karakter.
+    """
+
+    current = 0
+    maximum = 0
+
+    for text, _ in runs:
+
+        for ch in text:
+
+            if ch == "\n":
+
+                maximum = max(
+                    maximum,
+                    current
+                )
+
+                current = 0
+
+            elif ch == "\t":
+
+                current += 4
+
+            else:
+
+                current += 1
+
+    maximum = max(
+        maximum,
+        current
+    )
+
+    return maximum
+
+
+# ============================================================
+# MENGUBAH RUNS MENJADI TEKS
+# ============================================================
+
+def runs_to_text(runs):
+
+    return "".join(
+        text
+        for text, _ in runs
+    )
+
+
+# ============================================================
+# MEMBANGUN LINE START OFFSETS
+# ============================================================
+
+def build_line_offsets(text):
+
+    """
+    Membuat mapping:
+
+        nomor baris -> offset karakter
+
+    Digunakan untuk mengubah posisi tokenize
+    (line, column) menjadi posisi karakter absolut.
+    """
+
+    offsets = [0]
+
+    for index, ch in enumerate(text):
+
+        if ch == "\n":
+
+            offsets.append(
+                index + 1
+            )
+
+    return offsets
+
+
+# ============================================================
+# POSITION TOKENIZE -> OFFSET
+# ============================================================
+
+def position_to_offset(
+    line,
+    column,
+    line_offsets
+):
+
+    """
+    tokenize menggunakan posisi:
+
+        (line, column)
+
+    line dimulai dari 1.
+
+    column dimulai dari 0.
+    """
+
+    line_index = line - 1
+
+    if line_index < 0:
+        return None
+
+    if line_index >= len(line_offsets):
+        return None
+
+    return (
+        line_offsets[line_index]
+        + column
+    )
+
+
+# ============================================================
+# MENCARI BRACKET DENGAN PYTHON TOKENIZE
+# ============================================================
+
+def find_bracket_colors(text):
+
+    """
+    Menghasilkan dictionary:
+
+        offset -> RGB color
+
+    hanya untuk bracket Python yang benar-benar
+    merupakan token operator.
+
+    Dengan menggunakan tokenize:
+
+        foo("(test)")      -> bracket dalam string diabaikan
+        # [comment]        -> bracket dalam komentar diabaikan
+
+    Bracket yang berada dalam string/comment tidak
+    akan diberi warna bracket pair.
+    """
+
+    bracket_colors = {}
+
+    if not text:
+        return bracket_colors
+
+    line_offsets = build_line_offsets(
+        text
+    )
+
+    stack = []
+
+    try:
+
+        tokens = tokenize.generate_tokens(
+            io.StringIO(text).readline
+        )
+
+        for token in tokens:
+
+            token_type = token.type
+            token_string = token.string
+
+            # ------------------------------------------------
+            # Hanya token OP yang mungkin merupakan bracket.
+            # ------------------------------------------------
+
+            if token_type != tokenize.OP:
+                continue
+
+            if token_string in BRACKET_OPENERS:
+
+                offset = position_to_offset(
+                    token.start[0],
+                    token.start[1],
+                    line_offsets
+                )
+
+                if offset is None:
+                    continue
+
+                # Warna berdasarkan kedalaman sebelum
+                # bracket dibuka.
+
+                level = len(stack)
+
+                color = BRACKET_COLORS[
+                    level % len(BRACKET_COLORS)
+                ]
+
+                bracket_colors[offset] = color
+
+                stack.append(
+                    (
+                        token_string,
+                        offset,
+                        level
+                    )
+                )
+
+            elif token_string in BRACKET_CLOSERS:
+
+                offset = position_to_offset(
+                    token.start[0],
+                    token.start[1],
+                    line_offsets
+                )
+
+                if offset is None:
+                    continue
+
+                expected_open = BRACKET_PAIRS[
+                    token_string
+                ]
+
+                # ------------------------------------------------
+                # Pasangan normal.
+                # ------------------------------------------------
+
+                if stack and stack[-1][0] == expected_open:
+
+                    opening, opening_offset, level = (
+                        stack.pop()
+                    )
+
+                    color = BRACKET_COLORS[
+                        level
+                        % len(BRACKET_COLORS)
+                    ]
+
+                    bracket_colors[offset] = color
+
+                # ------------------------------------------------
+                # Jika kode memiliki bracket tidak seimbang.
+                # ------------------------------------------------
+
+                else:
+
+                    # Cari opening bracket yang sesuai
+                    # lebih jauh di dalam stack.
+
+                    matching_index = None
+
+                    for i in range(
+                        len(stack) - 1,
+                        -1,
+                        -1
+                    ):
+
+                        if stack[i][0] == expected_open:
+
+                            matching_index = i
+                            break
+
+                    if matching_index is not None:
+
+                        opening, opening_offset, level = (
+                            stack[matching_index]
+                        )
+
+                        color = BRACKET_COLORS[
+                            level
+                            % len(BRACKET_COLORS)
+                        ]
+
+                        bracket_colors[offset] = color
+
+                        # Buang bracket sampai pasangan.
+                        del stack[
+                            matching_index:
+                        ]
+
+                    else:
+
+                        # Tidak punya pasangan.
+                        # Gunakan warna level pertama.
+
+                        bracket_colors[offset] = (
+                            BRACKET_COLORS[0]
+                        )
+
+    except (
+        tokenize.TokenError,
+        IndentationError,
+        SyntaxError
+    ):
+
+        # ----------------------------------------------------
+        # Jika source sedang tidak lengkap / invalid,
+        # jangan membuat seluruh proses gagal.
+        #
+        # tokenize bisa gagal misalnya jika user sedang
+        # menyalin kode dengan triple quote yang belum ditutup.
+        #
+        # Dalam kondisi ini bracket_colors yang sudah ditemukan
+        # tetap digunakan.
+        # ----------------------------------------------------
+
+        pass
+
+    return bracket_colors
+
+
+# ============================================================
+# MENERAPKAN WARNA BRACKET KE RUNS
+# ============================================================
+
+def apply_bracket_colors(runs):
+
+    """
+    Mengambil warna bracket berdasarkan posisi absolut
+    lalu memasukkannya ke style masing-masing karakter.
+
+    Hanya bracket yang dihasilkan tokenize yang diubah.
+    """
+
+    text = runs_to_text(
+        runs
+    )
+
+    bracket_colors = find_bracket_colors(
+        text
+    )
+
+    if not bracket_colors:
+
+        return list(runs)
+
+    result = []
+
+    absolute_offset = 0
+
+    for text_part, style in runs:
+
+        if not text_part:
+
+            continue
+
+        current_text = []
+        current_style = None
+
+        for ch in text_part:
+
+            color = bracket_colors.get(
+                absolute_offset
+            )
+
+            if color is not None:
+
+                new_style = dict(
+                    style
+                )
+
+                new_style["color"] = (
+                    color
+                )
+
+            else:
+
+                new_style = dict(
+                    style
+                )
+
+            # ------------------------------------------------
+            # Gabungkan karakter yang memiliki style sama.
+            # ------------------------------------------------
+
+            if (
+                current_style is not None
+                and new_style == current_style
+            ):
+
+                current_text.append(
+                    ch
+                )
+
+            else:
+
+                if current_text:
+
+                    result.append(
+                        (
+                            "".join(
+                                current_text
+                            ),
+                            current_style
+                        )
+                    )
+
+                current_text = [
+                    ch
+                ]
+
+                current_style = new_style
+
+            absolute_offset += 1
+
+        if current_text:
+
+            result.append(
+                (
+                    "".join(
+                        current_text
+                    ),
+                    current_style
+                )
+            )
+
+    return result
+
+
+# ============================================================
+# RTF TEXT ESCAPE
+# ============================================================
+
+def rtf_text(text):
+
+    """
+    Mengubah teks biasa menjadi teks RTF yang aman.
+
+    Sangat penting untuk:
+    - backslash
+    - kurung kurawal
+    - Unicode
+    - tab
+    - newline
+    """
+
+    output = []
+
+    for ch in text:
+
+        code = ord(ch)
+
+        if ch == "\\":
+
+            output.append(
+                r"\\"
+            )
+
+        elif ch == "{":
+
+            output.append(
+                r"\{"
+            )
+
+        elif ch == "}":
+
+            output.append(
+                r"\}"
+            )
+
+        elif ch == "\t":
+
+            output.append(
+                r"\tab "
+            )
+
+        elif ch == "\n":
+
+            output.append(
+                r"\line "
+            )
+
+        elif code < 128:
+
+            output.append(ch)
+
+        else:
+
+            signed = (
+                code
+                if code < 32768
+                else code - 65536
+            )
+
+            output.append(
+                rf"\u{signed}?"
+            )
+
+    return "".join(output)
+
+
+# ============================================================
+# MENGUMPULKAN WARNA
+# ============================================================
+
+def collect_colors(runs):
+
+    colors = []
+
+    for _, style in runs:
+
+        for key in (
+            "color",
+            "background",
+        ):
+
+            color = style.get(
+                key
+            )
+
+            if color is not None:
+
+                if color not in colors:
+
+                    colors.append(
+                        color
+                    )
+
+    return colors
+
+
+# ============================================================
+# COLOR TABLE INDEX
+# ============================================================
+
+def color_number(colors, color):
+
+    """
+    RTF:
+
+        \\cf0 = automatic color
+
+    Sedangkan:
+
+        \\cf1 = colors[0]
+        \\cf2 = colors[1]
+        dst.
+    """
+
+    if color is None:
+        return 0
+
+    try:
+
+        return (
+            colors.index(color) + 1
+        )
+
+    except ValueError:
+
+        return 0
+
+
+# ============================================================
+# MEMBERSIHKAN RUNS
+# ============================================================
+
+def clean_runs(runs):
+
+    cleaned = []
+
+    for text, style in runs:
+
+        if not text:
+            continue
+
+        cleaned.append(
+            (
+                text,
+                style
+            )
+        )
+
+    # --------------------------------------------------------
+    # Hapus newline kosong di akhir.
+    # --------------------------------------------------------
+
+    while cleaned:
+
+        text, style = cleaned[-1]
+
+        if text == "\n":
+
+            cleaned.pop()
+
+        elif text.endswith("\n"):
+
+            cleaned[-1] = (
+                text.rstrip("\n"),
+                style
+            )
+
+            break
+
+        else:
+
+            break
+
+    return cleaned
+
+
+# ============================================================
+# MEMBUAT RTF
+# ============================================================
+
+def make_rtf(runs):
+
+    # --------------------------------------------------------
+    # Bersihkan runs.
+    # --------------------------------------------------------
+
+    runs = clean_runs(
+        list(runs)
+    )
+
+    # --------------------------------------------------------
+    # BRACKET COLORIZATION
+    #
+    # Sangat penting:
+    # dilakukan SETELAH HTML VS Code diparse,
+    # tetapi SEBELUM color table dibuat.
+    # --------------------------------------------------------
+
+    runs = apply_bracket_colors(
+        runs
+    )
+
+    # --------------------------------------------------------
+    # Kumpulkan semua warna.
+    # --------------------------------------------------------
+
+    colors = collect_colors(
+        runs
+    )
+
+    # --------------------------------------------------------
+    # Tambahkan background hitam
+    # ke color table.
+    # --------------------------------------------------------
+
+    if CODE_BACKGROUND not in colors:
+
+        colors.insert(
+            0,
+            CODE_BACKGROUND
+        )
+
+    black_index = color_number(
+        colors,
+        CODE_BACKGROUND
+    )
+
+    # --------------------------------------------------------
+    # Hitung panjang baris terpanjang.
+    # --------------------------------------------------------
+
+    max_chars = get_max_line_length(
+        runs
+    )
+
+    # --------------------------------------------------------
+    # Hitung lebar code box.
+    # --------------------------------------------------------
+
+    box_width = (
+        max_chars * CHAR_WIDTH
+    ) + PADDING
+
+    box_width = max(
+        box_width,
+        MIN_WIDTH
+    )
+
+    box_width = min(
+        box_width,
+        MAX_WIDTH
+    )
+
+    # --------------------------------------------------------
+    # RTF HEADER
+    # --------------------------------------------------------
+
+    rtf = []
+
+    rtf.append(
+        r"{\rtf1\ansi\deff0\uc1"
+    )
+
+    # --------------------------------------------------------
+    # FONT TABLE
+    # --------------------------------------------------------
+
+    rtf.append(
+        rf"{{\fonttbl"
+        rf"{{\f0\fnil\fcharset0 "
+        rf"{FONT_NAME};}}}}"
+    )
+
+    # --------------------------------------------------------
+    # COLOR TABLE
+    # --------------------------------------------------------
+
+    rtf.append(
+        r"{\colortbl;"
+    )
+
+    for r, g, b in colors:
+
+        rtf.append(
+            rf"\red{r}"
+            rf"\green{g}"
+            rf"\blue{b};"
+        )
+
+    rtf.append(
+        "}"
+    )
+
+    # --------------------------------------------------------
+    # CODE BOX
+    #
+    # Menggunakan tabel 1 cell.
+    # --------------------------------------------------------
+
+    rtf.append(
+        r"\trowd"
+    )
+
+    # Padding cell.
+    rtf.append(
+        r"\trgaph120"
+    )
+
+    # Posisi tabel.
+    rtf.append(
+        r"\trleft0"
+    )
+
+    # Background cell = hitam.
+    rtf.append(
+        rf"\clcbpat{black_index}"
+    )
+
+    # Border atas.
+    rtf.append(
+        r"\clbrdrt"
+        r"\brdrs"
+        r"\brdrw10"
+        r"\brdrcf1"
+    )
+
+    # Border kiri.
+    rtf.append(
+        r"\clbrdrl"
+        r"\brdrs"
+        r"\brdrw10"
+        r"\brdrcf1"
+    )
+
+    # Border bawah.
+    rtf.append(
+        r"\clbrdrb"
+        r"\brdrs"
+        r"\brdrw10"
+        r"\brdrcf1"
+    )
+
+    # Border kanan.
+    rtf.append(
+        r"\clbrdrr"
+        r"\brdrs"
+        r"\brdrw10"
+        r"\brdrcf1"
+    )
+
+    # Lebar cell.
+    rtf.append(
+        rf"\cellx{box_width}"
+    )
+
+    # --------------------------------------------------------
+    # PARAGRAPH
+    # --------------------------------------------------------
+
+    rtf.append(
+        r"\pard"
+    )
+
+    rtf.append(
+        r"\intbl"
+    )
+
+    rtf.append(
+        r"\f0"
+    )
+
+    # 12 pt = 24 half-points.
+    rtf.append(
+        rf"\fs{FONT_SIZE_PT * 2}"
+    )
+
+    # Line spacing.
+    rtf.append(
+        r"\sl276"
+    )
+
+    rtf.append(
+        r"\slmult1"
+    )
+
+    # --------------------------------------------------------
+    # SOURCE CODE
+    # --------------------------------------------------------
+
+    for text, style in runs:
+
+        if not text:
+            continue
+
+        # ----------------------------------------------------
+        # FOREGROUND COLOR
+        # ----------------------------------------------------
+
+        color = style.get(
+            "color"
+        )
+
+        if color is not None:
+
+            idx = color_number(
+                colors,
+                color
+            )
+
+            if idx > 0:
+
+                rtf.append(
+                    rf"\cf{idx} "
+                )
+
+            else:
+
+                rtf.append(
+                    r"\cf0 "
+                )
+
+        else:
+
+            rtf.append(
+                r"\cf0 "
+            )
+
+        # ----------------------------------------------------
+        # BACKGROUND HITAM
+        # ----------------------------------------------------
+
+        rtf.append(
+            rf"\highlight{black_index} "
+        )
+
+        # ----------------------------------------------------
+        # ITALIC
+        # ----------------------------------------------------
+
+        if style.get("italic"):
+
+            rtf.append(
+                r"\i "
+            )
+
+        else:
+
+            rtf.append(
+                r"\i0 "
+            )
+
+        # ----------------------------------------------------
+        # BOLD
+        # ----------------------------------------------------
+
+        if style.get("bold"):
+
+            rtf.append(
+                r"\b "
+            )
+
+        else:
+
+            rtf.append(
+                r"\b0 "
+            )
+
+        # ----------------------------------------------------
+        # SOURCE TEXT
+        # ----------------------------------------------------
+
+        rtf.append(
+            rtf_text(text)
+        )
+
+    # --------------------------------------------------------
+    # END CELL
+    # --------------------------------------------------------
+
+    rtf.append(
+        r"\cell"
+    )
+
+    rtf.append(
+        r"\row"
+    )
+
+    rtf.append(
+        r"\pard"
+    )
+
+    # END RTF.
+    rtf.append(
+        "}"
+    )
+
+    return "".join(rtf)
+
+
+# ============================================================
+# MEMBACA HTML DARI CLIPBOARD
+# ============================================================
+
+def read_vscode_html():
+
+    try:
+
+        result = subprocess.run(
+            [
+                "wl-paste",
+                "--type",
+                "text/html",
+            ],
+
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+
+            check=True,
+        )
+
+        return result.stdout.decode(
+            "utf-8",
+            errors="replace"
+        )
+
+    except FileNotFoundError:
+
+        print(
+            "ERROR: wl-paste tidak ditemukan.",
+            file=sys.stderr
+        )
+
+        sys.exit(1)
+
+    except subprocess.CalledProcessError:
+
+        print(
+            "ERROR: Clipboard tidak memiliki "
+            "format text/html.",
+            file=sys.stderr
+        )
+
+        sys.exit(1)
+
+
+# ============================================================
+# MENULIS RTF KE CLIPBOARD
+# ============================================================
+
+def write_rtf(rtf):
+
+    try:
+
+        subprocess.run(
+            [
+                "wl-copy",
+                "--type",
+                "text/rtf",
+            ],
+
+            input=rtf.encode(
+                "utf-8"
+            ),
+
+            check=True,
+        )
+
+    except FileNotFoundError:
+
+        print(
+            "ERROR: wl-copy tidak ditemukan.",
+            file=sys.stderr
+        )
+
+        sys.exit(1)
+
+    except subprocess.CalledProcessError:
+
+        print(
+            "ERROR: Gagal menulis "
+            "RTF ke clipboard.",
+            file=sys.stderr
+        )
+
+        sys.exit(1)
+
+
+# ============================================================
+# DEBUG WARNA
+# ============================================================
+
+def print_color_debug(runs):
+
+    colors = collect_colors(
+        runs
+    )
+
+    print()
+    print(
+        "=== WARNA YANG DITEMUKAN ==="
+    )
+
+    if not colors:
+
+        print(
+            "Tidak ada warna yang ditemukan."
+        )
+
+        return
+
+    for i, color in enumerate(
+        colors,
+        start=1
+    ):
+
+        r, g, b = color
+
+        print(
+            f"cf{i}: "
+            f"RGB({r}, {g}, {b}) "
+            f"HEX=#{r:02X}{g:02X}{b:02X}"
+        )
+
+
+# ============================================================
+# MAIN
+# ============================================================
+
+def main():
+
+    # --------------------------------------------------------
+    # Ambil HTML asli dari VS Code.
+    # --------------------------------------------------------
+
+    html = read_vscode_html()
+
+    if not html.strip():
+
+        print(
+            "ERROR: HTML clipboard kosong.",
+            file=sys.stderr
+        )
+
+        sys.exit(1)
+
+    # --------------------------------------------------------
+    # Parse HTML.
+    # --------------------------------------------------------
+
+    parser = VSCodeHTMLParser()
+
+    parser.feed(html)
+
+    if not parser.runs:
+
+        print(
+            "ERROR: Tidak ditemukan kode.",
+            file=sys.stderr
+        )
+
+        sys.exit(1)
+
+    # --------------------------------------------------------
+    # Debug warna asli dari HTML VS Code.
+    # --------------------------------------------------------
+
+    print_color_debug(
+        parser.runs
+    )
+
+    # --------------------------------------------------------
+    # HTML VS Code -> RTF.
+    # --------------------------------------------------------
+
+    rtf = make_rtf(
+        parser.runs
+    )
+
+    # --------------------------------------------------------
+    # Masukkan RTF ke clipboard.
+    # --------------------------------------------------------
+
+    write_rtf(
+        rtf
+    )
+
+    # --------------------------------------------------------
+    # Informasi.
+    # --------------------------------------------------------
+
+    max_chars = get_max_line_length(
+        parser.runs
+    )
+
+    print()
+    print(
+        "✓ HTML asli VS Code berhasil dibaca."
+    )
+
+    print(
+        "✓ Syntax highlighting VS Code dipertahankan."
+    )
+
+    print(
+        "✓ Indentasi dan whitespace dipertahankan."
+    )
+
+    print(
+        "✓ Bracket colorization One Dark diterapkan."
+    )
+
+    print(
+        "✓ Bracket di dalam string/comment diabaikan."
+    )
+
+    print(
+        "✓ Bracket multi-line didukung."
+    )
+
+    print(
+        "✓ Font: "
+        f"{FONT_NAME}"
+    )
+
+    print(
+        "✓ Ukuran: "
+        f"{FONT_SIZE_PT} pt"
+    )
+
+    print(
+        "✓ Background: hitam"
+    )
+
+    print(
+        "✓ Panjang baris terpanjang: "
+        f"{max_chars} karakter"
+    )
+
+    print(
+        "✓ Code box dibuat sebagai RTF table."
+    )
+
+    print()
+    print(
+        "→ Sekarang paste ke WPS dengan Ctrl+V."
+    )
+
+
+# ============================================================
+# START
+# ============================================================
+
+if __name__ == "__main__":
+
+    main()
