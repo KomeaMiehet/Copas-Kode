@@ -13,10 +13,10 @@ Daripada capek benerin spasi satu-satu secara manual, lahirlah **`copasKode`** s
 Intip hasil paste kode di aplikasi wps:
 
 <details>
-  <summary><b>Klik buat lihat pratinjau Dashboard</b></summary>
+  <summary><b>Klik buat lihat preview-nya</b></summary>
   <br>
-  <a href="preview/copas_kode" target="_blank">
-    <img src="preview/copas_kode" alt="tampilan paste kode di wps" width="100%">
+  <a href="preview/copas_kode.png" target="_blank">
+    <img src="preview/copas_kode.png" alt="tampilan paste kode di wps" width="100%">
   </a>
 </details>
 
